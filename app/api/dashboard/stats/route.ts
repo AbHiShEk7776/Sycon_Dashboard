@@ -1,0 +1,78 @@
+export const dynamic = "force-dynamic"
+/**
+ * GET /api/dashboard/stats  (legacy compat)
+ * Direct DB — PostgreSQL version.
+ */
+import { NextResponse, type NextRequest } from "next/server"
+import { executeQuery } from "@/lib/database"
+
+export async function GET(request: NextRequest) {
+  try {
+    const latestReadings = await executeQuery(`
+      SELECT
+        mr.id, mr.meter_id, mr.ts,
+        mr.v_rn, mr.v_yn, mr.v_bn,
+        mr.i_r, mr.i_y, mr.i_b,
+        mr.pf_total, mr.kw_total,
+        mr.kva_total, mr.kvar_total,
+        m.name AS meter_name, m.location AS meter_location,
+        m.organization_id,
+        mh.status AS health_status
+      FROM meter_readings mr
+      INNER JOIN (
+        SELECT mr2.meter_id, MAX(mr2.ts) AS max_ts
+        FROM meter_readings mr2
+        INNER JOIN meters m2 ON m2.id = mr2.meter_id AND m2.status = 'active'
+        GROUP BY mr2.meter_id
+      ) latest ON mr.meter_id = latest.meter_id AND mr.ts = latest.max_ts
+      INNER JOIN meters m ON m.id = mr.meter_id AND m.status = 'active'
+      LEFT JOIN meter_health mh ON mh.meter_id = mr.meter_id
+      ORDER BY m.name
+    `)
+
+    const meterCount       = latestReadings.length
+    const totalActivePower = latestReadings.reduce((s: number, r: any) => s + Number(r.kw_total ?? 0), 0)
+    const avgPowerFactor   = meterCount > 0
+      ? latestReadings.reduce((s: number, r: any) => s + Number(r.pf_total ?? 0), 0) / meterCount : 0
+
+    const [energyRow] = await executeQuery<{ total_kwh: number }>(`
+      SELECT COALESCE(SUM(kwh_import), 0) AS total_kwh
+      FROM energy_readings WHERE ts >= NOW() - INTERVAL '24 hours'
+    `)
+
+    const [alarmRow] = await executeQuery<{ cnt: number }>(`
+      SELECT COUNT(*) AS cnt FROM alarms WHERE status = 'active'
+    `)
+
+    const historicalData = await executeQuery(`
+      SELECT
+        TO_CHAR(DATE_TRUNC('hour', ts), 'YYYY-MM-DD HH24:00:00') AS hour,
+        ROUND(AVG(kw_total)::numeric, 4) AS avg_power,
+        ROUND(SUM(kw_total / 60.0)::numeric, 4) AS total_energy,
+        ROUND(AVG(pf_total)::numeric, 4) AS avg_pf,
+        COUNT(*) AS reading_count
+      FROM meter_readings
+      WHERE ts >= NOW() - INTERVAL '24 hours'
+      GROUP BY DATE_TRUNC('hour', ts)
+      ORDER BY hour ASC
+    `)
+
+    const topMeters = (latestReadings as any[])
+      .map((r: any) => ({ meter_id: r.meter_id, name: r.meter_name ?? r.meter_id, active_kw: Number(r.kw_total ?? 0) }))
+      .sort((a: any, b: any) => b.active_kw - a.active_kw).slice(0, 8)
+
+    return NextResponse.json({
+      totalActivePower: Math.round(totalActivePower * 100) / 100,
+      totalEnergy24h:   Math.round(Number(energyRow?.total_kwh ?? 0) * 100) / 100,
+      avgPowerFactor:   Math.round(avgPowerFactor * 1000) / 1000,
+      meterCount,
+      activeAlarms:     Number(alarmRow?.cnt ?? 0),
+      historicalData,
+      latestReadings,
+      topMeters,
+    })
+  } catch (error: any) {
+    console.error("[/api/dashboard/stats]", error?.message)
+    return NextResponse.json({ error: error?.message }, { status: 500 })
+  }
+}
